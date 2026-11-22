@@ -25,7 +25,7 @@ func TestServerWorksWithRealClient(t *testing.T) {
 	srv := NewServer(New())
 	defer srv.Close()
 
-	got, err := ai.NewLLMClient(srv.URL, "", "mock").Complete(context.Background(), ai.Prompt(50, 1), "garden hose")
+	got, err := ai.NewLLMClient(srv.URL, "", "mock").Complete(context.Background(), ai.Prompt(5, 15, 1), "garden hose")
 	if err != nil {
 		t.Fatalf("Complete: %v", err)
 	}

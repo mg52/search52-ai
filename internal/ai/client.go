@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"net/http"
 	"strings"
 	"time"
@@ -43,8 +42,8 @@ type LLMClient struct {
 }
 
 // NewLLMClient returns a client with the defaults: 10 minute timeout, 3
-// attempts, reasoning effort "none", temperature 0, 300 max tokens. Set the exported fields to
-// change them.
+// attempts, reasoning effort "none", temperature 0, 300 max tokens. Set the
+// exported fields to change them.
 func NewLLMClient(baseURL, apiKey, model string) *LLMClient {
 	return &LLMClient{
 		baseURL:         baseURL,
@@ -98,7 +97,7 @@ func (c *LLMClient) Complete(ctx context.Context, system, user string) (string, 
 	err := retry(ctx, c.MaxAttempts, func() error {
 		ctx, cancel := context.WithTimeout(ctx, c.Timeout)
 		defer cancel()
-		return postJSON(ctx, c.http, c.baseURL+"/chat/completions", c.apiKey, req, &resp)
+		return c.post(ctx, req, &resp)
 	})
 	if err != nil {
 		return "", err
@@ -116,21 +115,22 @@ func (c *LLMClient) Complete(ctx context.Context, system, user string) (string, 
 	return content, nil
 }
 
-func postJSON(ctx context.Context, client *http.Client, url, apiKey string, body, out any) error {
+// post sends body as JSON to the chat endpoint and decodes the reply into out.
+func (c *LLMClient) post(ctx context.Context, body, out any) error {
 	data, err := json.Marshal(body)
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(data))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/chat/completions", bytes.NewReader(data))
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if apiKey != "" {
-		req.Header.Set("Authorization", "Bearer "+apiKey)
+	if c.apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+c.apiKey)
 	}
 
-	resp, err := client.Do(req)
+	resp, err := c.http.Do(req)
 	if err != nil {
 		return err
 	}
@@ -163,23 +163,18 @@ func retryable(err error) bool {
 	return true
 }
 
+// retry calls fn up to attempts times (at least once), waiting 1s, 2s, 4s...
+// between tries, and stops early on success or an error that is not retryable.
 func retry(ctx context.Context, attempts int, fn func() error) error {
-	var err error
-	for i := 0; i < attempts; i++ {
-		if err = fn(); err == nil {
-			return nil
-		}
-		if !retryable(err) {
+	for i := 0; ; i++ {
+		err := fn()
+		if err == nil || !retryable(err) || i+1 >= attempts {
 			return err
 		}
-		if i < attempts-1 {
-			wait := time.Duration(math.Pow(2, float64(i))) * time.Second
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(wait):
-			}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Second << i):
 		}
 	}
-	return err
 }

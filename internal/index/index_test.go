@@ -22,7 +22,7 @@ func (f fakeLLM) Complete(_ context.Context, _, user string) (string, error) {
 	return out, nil
 }
 
-var testOpts = Options{MaxLabels: 50, MaxLabelWords: 1, MinLabelDocs: 5, MaxResults: 100, MinRelativeScore: 0.2}
+var testOpts = Options{IndexLabels: LabelRange{5, 15}, SearchLabels: LabelRange{10, 20}, MaxLabelWords: 1, MinLabelDocs: 5, MaxResults: 100, MinRelativeScore: 0.2}
 
 func newTestIndex() *Index {
 	return New(fakeLLM{
@@ -118,7 +118,7 @@ func TestParseLabels(t *testing.T) {
 		{" , \n", []string{}},
 	}
 	for _, tc := range tests {
-		if got := parseLabels(tc.raw, 1); !reflect.DeepEqual(got, tc.want) {
+		if got := parseLabels(tc.raw, 1, 50); !reflect.DeepEqual(got, tc.want) {
 			t.Errorf("parseLabels(%q) = %q, want %q", tc.raw, got, tc.want)
 		}
 	}
@@ -172,38 +172,41 @@ func TestSearchScore(t *testing.T) {
 	}
 }
 
-// The LLM is asked for MaxLabels labels, and if it returns more only the first
-// MaxLabels are kept (labels dropped for being too long do not use up a slot);
-// 0 keeps all.
-func TestMaxLabels(t *testing.T) {
+// The LLM is asked for IndexLabels when labelling a document and SearchLabels
+// when labelling a query, and if it returns more only the first Max are kept
+// (labels dropped for being too long do not use up a slot).
+func TestLabelRanges(t *testing.T) {
+	opts := Options{IndexLabels: LabelRange{2, 3}, SearchLabels: LabelRange{4, 6}, MaxLabelWords: 1}
 	llm := &promptLLM{}
-	if _, err := New(llm, Options{MaxLabels: 3, MaxLabelWords: 1}).Add(context.Background(), "a", "x"); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(llm.systems[0], "Return from 1 to 3 labels") {
-		t.Errorf("prompt lacks the label count:\n%s", llm.systems[0])
+	ctx := context.Background()
+	idx := New(llm, opts)
+	idx.Add(ctx, "a", "x")
+	idx.Search(ctx, "x")
+	if !strings.Contains(llm.systems[0], "Return from 2 to 3 labels") || !strings.Contains(llm.systems[1], "Return from 4 to 6 labels") {
+		t.Errorf("prompts lack the label ranges:\n%s\n%s", llm.systems[0], llm.systems[1])
 	}
 
-	idx := New(fakeLLM{"x": "a, two words, b, c, d, e"}, Options{MaxLabels: 3, MaxLabelWords: 1})
-	if labels, _ := idx.Add(context.Background(), "a", "x"); !reflect.DeepEqual(labels, []string{"a", "b", "c"}) {
-		t.Errorf("labels = %v, want the first 3 one-word labels", labels)
+	idx = New(fakeLLM{"x": "a, two words, b, c, d, e, f, g, h"}, opts)
+	if labels, _ := idx.Add(ctx, "a", "x"); !reflect.DeepEqual(labels, []string{"a", "b", "c"}) {
+		t.Errorf("document labels = %v, want the first 3 one-word labels", labels)
 	}
-	idx = New(fakeLLM{"x": "a, b, c, d, e"}, Options{})
-	if labels, _ := idx.Add(context.Background(), "a", "x"); len(labels) != 5 {
-		t.Errorf("MaxLabels 0 should keep all, got %v", labels)
+	if _, labels, _ := idx.Search(ctx, "x"); !reflect.DeepEqual(labels, []string{"a", "b", "c", "d", "e", "f"}) {
+		t.Errorf("query labels = %v, want the first 6 one-word labels", labels)
 	}
 }
 
-// Documents and queries share one prompt, and it never lists existing labels.
-func TestSinglePrompt(t *testing.T) {
+// Documents share one prompt and queries another that differs only in the label
+// range; neither lists existing labels.
+func TestPromptPerPurpose(t *testing.T) {
 	llm := &promptLLM{}
 	idx := New(llm, testOpts)
 	ctx := context.Background()
 	idx.Add(ctx, "a", "first")
 	idx.Add(ctx, "b", "second")
 	idx.Search(ctx, "query")
-	if llm.systems[0] != llm.systems[1] || llm.systems[1] != llm.systems[2] || strings.Contains(llm.systems[2], "already used") {
-		t.Errorf("prompts differ or leak labels: %q", llm.systems)
+	doc, query := ai.Prompt(5, 15, 1), ai.Prompt(10, 20, 1)
+	if llm.systems[0] != doc || llm.systems[1] != doc || llm.systems[2] != query {
+		t.Errorf("prompts = %q", llm.systems)
 	}
 }
 
@@ -288,24 +291,24 @@ func TestRelativeScoreCutoff(t *testing.T) {
 	}
 }
 
-// MaxLabelWords decides which labels are kept; <= 0 keeps all.
+// MaxLabelWords decides which labels are kept.
 func TestParseLabelsMaxWords(t *testing.T) {
 	raw := "kettle, Noise Cancelling, usb-c-hub"
 	for maxWords, want := range map[int][]string{
 		1: {"kettle"},
 		2: {"kettle", "noise-cancelling"},
-		0: {"kettle", "noise-cancelling", "usb-c-hub"},
+		3: {"kettle", "noise-cancelling", "usb-c-hub"},
 	} {
-		if got := parseLabels(raw, maxWords); !reflect.DeepEqual(got, want) {
+		if got := parseLabels(raw, maxWords, 50); !reflect.DeepEqual(got, want) {
 			t.Errorf("parseLabels(%q, %d) = %q, want %q", raw, maxWords, got, want)
 		}
 	}
 }
 
-// Zero options switch the search limits off: no weight floor, no cutoff, no cap.
-func TestSearchLimitsOff(t *testing.T) {
+// MinRelativeScore 0 keeps every match, however low its score.
+func TestSearchNoCutoff(t *testing.T) {
 	llm := fakeLLM{"top": "a, b, c, d, e, f", "drop": "a", "q": "a, b, c, d, e, f"}
-	idx := New(llm, Options{})
+	idx := New(llm, Options{IndexLabels: LabelRange{5, 15}, SearchLabels: LabelRange{10, 20}, MaxLabelWords: 1, MinLabelDocs: 1, MaxResults: 100})
 	ctx := context.Background()
 	idx.Add(ctx, "top", "top")
 	idx.Add(ctx, "drop", "drop")
@@ -333,7 +336,7 @@ func TestSendExistingLabels(t *testing.T) {
 	ctx := context.Background()
 
 	on := &recordLLM{answers: answers}
-	idx := New(on, Options{MaxLabels: 50, MaxLabelWords: 1, SendExistingLabels: true})
+	idx := New(on, Options{IndexLabels: LabelRange{5, 15}, SearchLabels: LabelRange{10, 20}, MaxLabelWords: 1, MinLabelDocs: 1, MaxResults: 100, SendExistingLabels: true})
 	idx.Add(ctx, "a", "a")
 	idx.Add(ctx, "b", "b")
 	idx.Add(ctx, "c", "c")
@@ -353,12 +356,13 @@ func TestSendExistingLabels(t *testing.T) {
 	}
 
 	off := &recordLLM{answers: answers}
-	idx = New(off, Options{MaxLabels: 50, MaxLabelWords: 1})
+	idx = New(off, Options{IndexLabels: LabelRange{5, 15}, SearchLabels: LabelRange{10, 20}, MaxLabelWords: 1})
 	idx.Add(ctx, "a", "a")
 	idx.Add(ctx, "b", "b")
 	idx.Search(ctx, "q")
+	want := []string{ai.Prompt(5, 15, 1), ai.Prompt(5, 15, 1), ai.Prompt(10, 20, 1)} // two documents, then the query
 	for i, s := range off.systems {
-		if strings.Contains(s, "already used") || s != ai.Prompt(50, 1) {
+		if s != want[i] {
 			t.Errorf("prompt %d without the flag must be the plain prompt:\n%s", i, s)
 		}
 	}

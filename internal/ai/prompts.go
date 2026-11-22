@@ -16,7 +16,7 @@ Write the labels in this order:
 2. Then the specific and detailed labels: the main thing, its type, its features, and the brand name if there is one.
 
 Rules:
-- Return from 1 to {{max}} labels. You do not have to reach {{max}}: fewer labels are fine when the text needs fewer. Every label must be relevant to the text.
+- Return from {{min}} to {{max}} labels. Every label must be relevant to the text.
 - {{words}}
 - Use simple, plain words that anyone understands. Make the labels as simple and clear as possible.
 - Always write the labels in English, even if the text is in another language.
@@ -35,30 +35,26 @@ Labels already used in the index, most used first:
 When one of these labels fits the text, use it exactly as written instead of inventing a similar one. Only add a new label when none of them fits.`
 
 // Prompt is the system prompt that turns a document or a search query into
-// 1 to maxLabels labels of at most maxWords words each (<= 0: any length), broad
-// categories first.
-func Prompt(maxLabels, maxWords int) string {
-	return strings.NewReplacer("{{max}}", strconv.Itoa(maxLabels), "{{words}}", wordsRule(maxWords)).Replace(prompt)
+// minLabels to maxLabels labels of at most maxWords words each, broad categories first.
+func Prompt(minLabels, maxLabels, maxWords int) string {
+	return strings.NewReplacer("{{min}}", strconv.Itoa(minLabels), "{{max}}", strconv.Itoa(maxLabels), "{{words}}", wordsRule(maxWords)).Replace(prompt)
 }
 
 func wordsRule(maxWords int) string {
-	switch {
-	case maxWords == 1:
+	if maxWords == 1 {
 		return "Each label is exactly one word, lowercase, with no spaces or hyphens. Never use two words in one label."
-	case maxWords > 1:
-		return fmt.Sprintf("Each label is 1 to %d words, lowercase. Never more than %d words.", maxWords, maxWords)
 	}
-	return "Each label is a short word or phrase, lowercase."
+	return fmt.Sprintf("Each label is 1 to %d words, lowercase. Never more than %d words.", maxWords, maxWords)
 }
 
 // PromptWithLabels is Prompt followed by the labels the index already has, which
 // the caller passes most used first. It is for when the LLM should reuse those
 // labels instead of inventing synonyms. Prompt is unchanged and is a prefix of
 // this text.
-func PromptWithLabels(maxLabels, maxWords int, existing []string) string {
+func PromptWithLabels(minLabels, maxLabels, maxWords int, existing []string) string {
 	list := "(none yet)"
 	if len(existing) > 0 {
 		list = strings.Join(existing, ", ")
 	}
-	return Prompt(maxLabels, maxWords) + strings.ReplaceAll(existingLabelsBlock, "{{labels}}", list)
+	return Prompt(minLabels, maxLabels, maxWords) + strings.ReplaceAll(existingLabelsBlock, "{{labels}}", list)
 }

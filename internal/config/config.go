@@ -1,6 +1,8 @@
 package config
 
 import (
+	"cmp"
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -8,7 +10,8 @@ import (
 )
 
 // Config is read from environment variables by Load. Each field names its
-// variable; README.md has the same table.
+// variable; README.md has the same table. Everything the LLM is asked or
+// configured to do starts with LLM_.
 type Config struct {
 	// PORT: HTTP port the server listens on.
 	Port string
@@ -40,23 +43,28 @@ type Config struct {
 	// A label list is short (about 3 tokens per label), so this is a safety net:
 	// it stops a model that never ends the list from running for minutes. If a
 	// reply is cut off, its last, possibly half written label is dropped. Keep it
-	// well above MAX_LABELS x 3.
+	// well above LLM_MAX_LABELS_FOR_SEARCH x 3.
 	LLMMaxTokens int
-
-	// MAX_LABELS: the LLM is asked for 1 to MAX_LABELS labels per document or query
-	// (it may use fewer), broad categories first. The first MAX_LABELS labels it returns (after labels that
-	// break MAX_LABEL_WORDS are removed) go into the index, so extras are dropped.
-	MaxLabels int
-	// SEND_EXISTING_LABELS: true or false. When true, every labelling call (for
+	// LLM_MIN_LABELS_FOR_INDEX and LLM_MAX_LABELS_FOR_INDEX: the LLM is asked for
+	// this many labels (min to max, broad categories first) when it labels a
+	// document being indexed. The first max labels it returns (after labels that
+	// break LLM_MAX_LABEL_WORDS are removed) are stored, so extras are dropped;
+	// a shorter list is accepted as it is.
+	LLMMinLabelsForIndex, LLMMaxLabelsForIndex int
+	// LLM_MIN_LABELS_FOR_SEARCH and LLM_MAX_LABELS_FOR_SEARCH: the same for the
+	// search query. Queries are short, so they usually want a wider net than
+	// documents to reach the same vocabulary.
+	LLMMinLabelsForSearch, LLMMaxLabelsForSearch int
+	// LLM_MAX_LABEL_WORDS: most words in one label. With 1 the LLM is asked for
+	// single words and any longer label is ignored. Words are split on spaces,
+	// underscores and hyphens.
+	LLMMaxLabelWords int
+	// LLM_SEND_EXISTING_LABELS: true or false. When true, every labelling call (for
 	// documents and for search queries) also gets the labels the index already
 	// has, most used first, and the LLM is told to reuse them instead of inventing
 	// synonyms. That makes the vocabulary more consistent but the prompt grows with
 	// the index (it carries every label), so each call gets slower and costlier.
-	SendExistingLabels bool
-	// MAX_LABEL_WORDS: most words in one label. With 1 the LLM is asked for
-	// single words and any longer label is ignored. Words are split on spaces,
-	// underscores and hyphens.
-	MaxLabelWords int
+	LLMSendExistingLabels bool
 
 	// MIN_LABEL_DOCS: when weighing a search, a label counts as having at least
 	// this many documents, so a label that only one or two documents happen to
@@ -70,75 +78,100 @@ type Config struct {
 	MaxResults int
 }
 
+// Load reads the configuration and reports every invalid or missing variable at once.
 func Load() (*Config, error) {
 	c := &Config{
-		Port:               "8080",
-		LLMBaseURL:         os.Getenv("LLM_BASE_URL"),
-		LLMModel:           os.Getenv("LLM_MODEL"),
-		LLMAPIKey:          os.Getenv("LLM_API_KEY"),
-		LLMTimeout:         10 * time.Minute,
-		LLMMaxAttempts:     3,
-		LLMReasoningEffort: "none",
-		LLMTemperature:     0,
-		LLMMaxTokens:       300,
-		MaxLabels:          50,
-		MaxLabelWords:      1,
-		MinLabelDocs:       5,
-		MinRelativeScore:   0.2,
-		MaxResults:         100,
-	}
-	if v := os.Getenv("PORT"); v != "" {
-		c.Port = v
+		Port:                  cmp.Or(os.Getenv("PORT"), "8080"),
+		LLMBaseURL:            os.Getenv("LLM_BASE_URL"),
+		LLMModel:              os.Getenv("LLM_MODEL"),
+		LLMAPIKey:             os.Getenv("LLM_API_KEY"),
+		LLMTimeout:            10 * time.Minute,
+		LLMMaxAttempts:        3,
+		LLMReasoningEffort:    "none",
+		LLMMaxTokens:          300,
+		LLMMinLabelsForIndex:  5,
+		LLMMaxLabelsForIndex:  15,
+		LLMMinLabelsForSearch: 5,
+		LLMMaxLabelsForSearch: 15,
+		LLMMaxLabelWords:      1,
+		MinLabelDocs:          5,
+		MinRelativeScore:      0.2,
+		MaxResults:            100,
 	}
 	if v, ok := os.LookupEnv("LLM_REASONING_EFFORT"); ok {
 		c.LLMReasoningEffort = v // empty is allowed: it omits the field
 	}
-	for name, dst := range map[string]*int{
-		"LLM_MAX_ATTEMPTS": &c.LLMMaxAttempts,
-		"LLM_MAX_TOKENS":   &c.LLMMaxTokens,
-		"MAX_LABELS":       &c.MaxLabels,
-		"MAX_LABEL_WORDS":  &c.MaxLabelWords,
-		"MIN_LABEL_DOCS":   &c.MinLabelDocs,
-		"MAX_RESULTS":      &c.MaxResults,
-	} {
-		if v := os.Getenv(name); v != "" {
-			n, err := strconv.Atoi(v)
-			if err != nil || n < 1 {
-				return nil, fmt.Errorf("%s must be a positive integer, got %q", name, v)
-			}
-			*dst = n
-		}
+	err := errors.Join(
+		required("LLM_BASE_URL", c.LLMBaseURL),
+		required("LLM_MODEL", c.LLMModel),
+		duration("LLM_TIMEOUT", &c.LLMTimeout),
+		positiveInt("LLM_MAX_ATTEMPTS", &c.LLMMaxAttempts),
+		number("LLM_TEMPERATURE", &c.LLMTemperature, 0, 2),
+		positiveInt("LLM_MAX_TOKENS", &c.LLMMaxTokens),
+		positiveInt("LLM_MIN_LABELS_FOR_INDEX", &c.LLMMinLabelsForIndex),
+		positiveInt("LLM_MAX_LABELS_FOR_INDEX", &c.LLMMaxLabelsForIndex),
+		positiveInt("LLM_MIN_LABELS_FOR_SEARCH", &c.LLMMinLabelsForSearch),
+		positiveInt("LLM_MAX_LABELS_FOR_SEARCH", &c.LLMMaxLabelsForSearch),
+		positiveInt("LLM_MAX_LABEL_WORDS", &c.LLMMaxLabelWords),
+		boolean("LLM_SEND_EXISTING_LABELS", &c.LLMSendExistingLabels),
+		positiveInt("MIN_LABEL_DOCS", &c.MinLabelDocs),
+		number("MIN_RELATIVE_SCORE", &c.MinRelativeScore, 0, 1),
+		positiveInt("MAX_RESULTS", &c.MaxResults),
+	)
+	if err == nil { // the ranges can only be compared once they are known to be numbers
+		err = errors.Join(
+			notAbove("LLM_MIN_LABELS_FOR_INDEX", c.LLMMinLabelsForIndex, "LLM_MAX_LABELS_FOR_INDEX", c.LLMMaxLabelsForIndex),
+			notAbove("LLM_MIN_LABELS_FOR_SEARCH", c.LLMMinLabelsForSearch, "LLM_MAX_LABELS_FOR_SEARCH", c.LLMMaxLabelsForSearch),
+		)
 	}
-	if v := os.Getenv("LLM_TIMEOUT"); v != "" {
-		d, err := time.ParseDuration(v)
-		if err != nil || d <= 0 {
-			return nil, fmt.Errorf("LLM_TIMEOUT must be a positive duration like 90s or 10m, got %q", v)
-		}
-		c.LLMTimeout = d
-	}
-	if v := os.Getenv("LLM_TEMPERATURE"); v != "" {
-		f, err := strconv.ParseFloat(v, 64)
-		if err != nil || f < 0 || f > 2 {
-			return nil, fmt.Errorf("LLM_TEMPERATURE must be a number from 0 to 2, got %q", v)
-		}
-		c.LLMTemperature = f
-	}
-	if v := os.Getenv("SEND_EXISTING_LABELS"); v != "" {
-		b, err := strconv.ParseBool(v)
-		if err != nil {
-			return nil, fmt.Errorf("SEND_EXISTING_LABELS must be true or false, got %q", v)
-		}
-		c.SendExistingLabels = b
-	}
-	if v := os.Getenv("MIN_RELATIVE_SCORE"); v != "" {
-		f, err := strconv.ParseFloat(v, 64)
-		if err != nil || f < 0 || f > 1 {
-			return nil, fmt.Errorf("MIN_RELATIVE_SCORE must be a number from 0 to 1, got %q", v)
-		}
-		c.MinRelativeScore = f
-	}
-	if c.LLMBaseURL == "" || c.LLMModel == "" {
-		return nil, fmt.Errorf("LLM_BASE_URL and LLM_MODEL are required")
+	if err != nil {
+		return nil, err
 	}
 	return c, nil
+}
+
+func notAbove(lowName string, low int, highName string, high int) error {
+	if low > high {
+		return fmt.Errorf("%s (%d) must not be more than %s (%d)", lowName, low, highName, high)
+	}
+	return nil
+}
+
+func required(name, value string) error {
+	if value == "" {
+		return fmt.Errorf("%s is required", name)
+	}
+	return nil
+}
+
+// parse stores the variable name in dst when it is set. A value that does not
+// convert, or that valid rejects, is an error saying what was expected.
+func parse[T any](name string, dst *T, convert func(string) (T, error), valid func(T) bool, want string) error {
+	v := os.Getenv(name)
+	if v == "" {
+		return nil
+	}
+	n, err := convert(v)
+	if err != nil || !valid(n) {
+		return fmt.Errorf("%s must be %s, got %q", name, want, v)
+	}
+	*dst = n
+	return nil
+}
+
+func positiveInt(name string, dst *int) error {
+	return parse(name, dst, strconv.Atoi, func(n int) bool { return n > 0 }, "a positive integer")
+}
+
+func duration(name string, dst *time.Duration) error {
+	return parse(name, dst, time.ParseDuration, func(d time.Duration) bool { return d > 0 }, "a positive duration like 90s or 10m")
+}
+
+func number(name string, dst *float64, lo, hi float64) error {
+	return parse(name, dst, func(s string) (float64, error) { return strconv.ParseFloat(s, 64) },
+		func(f float64) bool { return f >= lo && f <= hi }, fmt.Sprintf("a number from %g to %g", lo, hi))
+}
+
+func boolean(name string, dst *bool) error {
+	return parse(name, dst, strconv.ParseBool, func(bool) bool { return true }, "true or false")
 }

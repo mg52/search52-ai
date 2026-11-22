@@ -17,14 +17,20 @@ func main() {
 	}
 
 	llm := ai.NewLLMClient(cfg.LLMBaseURL, cfg.LLMAPIKey, cfg.LLMModel)
-	llm.Timeout, llm.MaxAttempts, llm.ReasoningEffort, llm.Temperature, llm.MaxTokens = cfg.LLMTimeout, cfg.LLMMaxAttempts, cfg.LLMReasoningEffort, cfg.LLMTemperature, cfg.LLMMaxTokens
+	llm.Timeout = cfg.LLMTimeout
+	llm.MaxAttempts = cfg.LLMMaxAttempts
+	llm.ReasoningEffort = cfg.LLMReasoningEffort
+	llm.Temperature = cfg.LLMTemperature
+	llm.MaxTokens = cfg.LLMMaxTokens
+
 	idx := index.New(llm, index.Options{
-		MaxLabels:          cfg.MaxLabels,
-		MaxLabelWords:      cfg.MaxLabelWords,
+		IndexLabels:        index.LabelRange{Min: cfg.LLMMinLabelsForIndex, Max: cfg.LLMMaxLabelsForIndex},
+		SearchLabels:       index.LabelRange{Min: cfg.LLMMinLabelsForSearch, Max: cfg.LLMMaxLabelsForSearch},
+		MaxLabelWords:      cfg.LLMMaxLabelWords,
+		SendExistingLabels: cfg.LLMSendExistingLabels,
 		MinLabelDocs:       cfg.MinLabelDocs,
-		MaxResults:         cfg.MaxResults,
 		MinRelativeScore:   cfg.MinRelativeScore,
-		SendExistingLabels: cfg.SendExistingLabels,
+		MaxResults:         cfg.MaxResults,
 	})
 
 	addr := ":" + cfg.Port

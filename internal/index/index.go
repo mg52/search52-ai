@@ -4,9 +4,12 @@
 package index
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"maps"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -31,23 +34,27 @@ type Result struct {
 	Score float64 `json:"score"`
 }
 
-// Options tunes labelling and search. Zero values switch a limit off, except
-// where noted; config.Load supplies the defaults.
+// LabelRange is how many labels the LLM is asked for: Min to Max.
+type LabelRange struct{ Min, Max int }
+
+// Options tunes labelling and search. Every field is required: config.Load
+// supplies the defaults.
 type Options struct {
-	// MaxLabels is how many labels the LLM is asked for, and the most that are
-	// kept: the first ones it returns (broad categories come first) (<= 0: keep all).
-	MaxLabels int
-	// MaxLabelWords: labels with more words are ignored (<= 0: no limit).
+	// IndexLabels and SearchLabels are how many labels the LLM is asked for when
+	// labelling a document and a search query. Of the labels it returns only the
+	// first Max are kept (broad categories come first); a shorter list is accepted.
+	IndexLabels, SearchLabels LabelRange
+	// MaxLabelWords: labels with more words are ignored.
 	MaxLabelWords int
 	// MinLabelDocs is the fewest documents a label counts as having when weighing
 	// a search, so a label that only one or two documents happen to have cannot
-	// dominate (<= 1: no floor).
+	// dominate.
 	MinLabelDocs int
-	// MaxResults is the most documents Search returns (<= 0: no limit).
+	// MaxResults is the most documents Search returns.
 	MaxResults int
 	// MinRelativeScore drops results scoring less than this fraction of the best
 	// result, which trims the long tail of documents that share only generic
-	// labels (0: keep all).
+	// labels (0 keeps all).
 	MinRelativeScore float64
 	// SendExistingLabels adds the labels the index already has, most used first,
 	// to the LLM prompt so it reuses them instead of inventing synonyms. Every
@@ -78,7 +85,7 @@ func New(llm Chatter, opts Options) *Index {
 // Add labels content with the LLM and stores it under id, replacing any
 // existing document with that id. It returns the labels the document got.
 func (idx *Index) Add(ctx context.Context, id, content string) ([]string, error) {
-	labels, err := idx.labels(ctx, content)
+	labels, err := idx.labels(ctx, content, idx.opts.IndexLabels)
 	if err != nil {
 		return nil, err
 	}
@@ -118,75 +125,73 @@ func (idx *Index) removeLocked(id string) {
 }
 
 // Search labels query with the LLM and returns the documents sharing at least
-// one label with it, plus the query's labels.
-//
-// A rare label counts for more than a common one: each of the query's labels
-// that is in the index is worth total/size, where size is the number of
-// documents with that label and total is the sum of those sizes over the
-// query's labels (not the whole index; labels missing from the index count 0).
-// With labels of 100, 200 and 150 documents total is 450, so the weights are
-// 4.5, 2.25 and 3. To stop a label that only one or two documents happen to
-// have from dominating, size counts as at least Options.MinLabelDocs when weighing. A
-// document's score is the sum of the weights of the labels it has. Results are
-// ordered by score, then id, and cut to the first Options.MaxResults. Results
-// scoring under Options.MinRelativeScore of the best one are dropped too (the best result always
-// stays, so a query whose labels all match something never comes back empty).
+// one label with it, plus the query's labels. Results are ordered by score,
+// then id, and results scoring under Options.MinRelativeScore of the best one
+// are dropped (the best result always stays, so a query whose labels all match
+// something never comes back empty). Only the first Options.MaxResults remain.
 func (idx *Index) Search(ctx context.Context, query string) ([]Result, []string, error) {
-	labels, err := idx.labels(ctx, query)
+	labels, err := idx.labels(ctx, query, idx.opts.SearchLabels)
 	if err != nil {
 		return nil, nil, err
 	}
 
+	results := idx.match(labels)
+	slices.SortFunc(results, func(a, b Result) int {
+		return cmp.Or(cmp.Compare(b.Score, a.Score), cmp.Compare(a.ID, b.ID))
+	})
+	if len(results) > 0 {
+		cut := results[0].Score * idx.opts.MinRelativeScore
+		results = results[:sort.Search(len(results), func(i int) bool { return results[i].Score < cut })]
+	}
+	return results[:min(len(results), idx.opts.MaxResults)], labels, nil
+}
+
+// match scores every document that shares a label with labels.
+//
+// A rare label counts for more than a common one: each label that is in the
+// index is worth total/size, where size is the number of documents with that
+// label and total is the sum of those sizes over the labels (not the whole
+// index; labels missing from the index count 0). With labels of 100, 200 and
+// 150 documents total is 450, so the weights are 4.5, 2.25 and 3. To stop a
+// label that only one or two documents happen to have from dominating, size
+// counts as at least Options.MinLabelDocs when weighing. A document's score is
+// the sum of the weights of the labels it has.
+func (idx *Index) match(labels []string) []Result {
 	idx.mu.RLock()
-	total := 0.0
+	defer idx.mu.RUnlock()
+
+	total := 0
 	for _, l := range labels {
-		total += float64(len(idx.byLabel[l]))
+		total += len(idx.byLabel[l])
 	}
 	scores := make(map[string]float64)
 	for _, l := range labels {
+		weight := float64(total) / float64(max(len(idx.byLabel[l]), idx.opts.MinLabelDocs))
 		for id := range idx.byLabel[l] {
-			scores[id] += total / float64(max(len(idx.byLabel[l]), idx.opts.MinLabelDocs))
+			scores[id] += weight
 		}
 	}
 	results := make([]Result, 0, len(scores))
 	for id, score := range scores {
 		results = append(results, Result{Document: idx.docs[id], Score: math.Round(score*100) / 100})
 	}
-	idx.mu.RUnlock()
-
-	sort.Slice(results, func(i, j int) bool {
-		a, b := results[i], results[j]
-		if a.Score != b.Score {
-			return a.Score > b.Score
-		}
-		return a.ID < b.ID
-	})
-	if len(results) > 0 && idx.opts.MinRelativeScore > 0 {
-		cut := results[0].Score * idx.opts.MinRelativeScore
-		results = results[:sort.Search(len(results), func(i int) bool { return results[i].Score < cut })]
-	}
-	if max := idx.opts.MaxResults; max > 0 && len(results) > max {
-		results = results[:max]
-	}
-	return results, labels, nil
+	return results
 }
 
-// labels asks the LLM for the normalized labels of text.
-func (idx *Index) labels(ctx context.Context, text string) ([]string, error) {
-	prompt := ai.Prompt(idx.opts.MaxLabels, idx.opts.MaxLabelWords)
-	if idx.opts.SendExistingLabels {
-		prompt = ai.PromptWithLabels(idx.opts.MaxLabels, idx.opts.MaxLabelWords, idx.existingLabels())
+// labels asks the LLM for the normalized labels of text, r of them.
+func (idx *Index) labels(ctx context.Context, text string, r LabelRange) ([]string, error) {
+	o := idx.opts
+	prompt := ai.Prompt(r.Min, r.Max, o.MaxLabelWords)
+	if o.SendExistingLabels {
+		prompt = ai.PromptWithLabels(r.Min, r.Max, o.MaxLabelWords, idx.existingLabels())
 	}
 	raw, err := idx.llm.Complete(ctx, prompt, text)
 	if err != nil {
 		return nil, err
 	}
-	labels := parseLabels(raw, idx.opts.MaxLabelWords)
+	labels := parseLabels(raw, o.MaxLabelWords, r.Max)
 	if len(labels) == 0 {
 		return nil, fmt.Errorf("LLM returned no labels: %q", raw)
-	}
-	if max := idx.opts.MaxLabels; max > 0 && len(labels) > max {
-		labels = labels[:max]
 	}
 	return labels, nil
 }
@@ -196,52 +201,43 @@ func (idx *Index) labels(ctx context.Context, text string) ([]string, error) {
 func (idx *Index) existingLabels() []string {
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
-	out := make([]string, 0, len(idx.byLabel))
-	for l := range idx.byLabel {
-		out = append(out, l)
-	}
-	sort.Slice(out, func(i, j int) bool {
-		a, b := out[i], out[j]
-		if na, nb := len(idx.byLabel[a]), len(idx.byLabel[b]); na != nb {
-			return na > nb
-		}
-		return a < b
+	out := slices.Collect(maps.Keys(idx.byLabel))
+	slices.SortFunc(out, func(a, b string) int {
+		return cmp.Or(cmp.Compare(len(idx.byLabel[b]), len(idx.byLabel[a])), cmp.Compare(a, b))
 	})
 	return out
 }
+
+var wordSeparators = strings.NewReplacer("_", " ", "-", " ")
 
 // parseLabels reads "label1, label2" (newlines also separate) into
 // de-duplicated labels, tolerating the junk models add around them: code
 // fences, quotes, bullets, trailing periods and blank entries. Each label is
 // lowercased and its spaces, underscores and hyphens become single hyphens
 // ("Noise Cancelling" and "noise_cancelling" both give "noise-cancelling").
-// Labels of more than maxWords words are dropped, and each word loses a
-// plural ending (see singular) so "waffles" and "waffle" match.
-func parseLabels(raw string, maxWords int) []string {
+// Labels of more than maxWords words are dropped, each word loses a plural
+// ending (see singular) so "waffles" and "waffle" match, and only the first
+// maxLabels labels are kept.
+func parseLabels(raw string, maxWords, maxLabels int) []string {
 	fields := strings.FieldsFunc(raw, func(r rune) bool { return r == ',' || r == '\n' })
-	seen := make(map[string]struct{}, len(fields))
 	out := make([]string, 0, len(fields))
-	for _, l := range fields {
-		l = strings.ToLower(strings.TrimSpace(l))
-		if strings.HasPrefix(l, "```") {
+	for _, f := range fields {
+		f = strings.ToLower(strings.TrimSpace(f))
+		if strings.HasPrefix(f, "```") {
 			continue // a fence line such as ``` or ```text
 		}
-		l = strings.Trim(l, " \t\r-*•\"'`.") // bullets, quotes, trailing period
-		words := strings.FieldsFunc(l, func(r rune) bool { return r == ' ' || r == '\t' || r == '_' || r == '-' })
-		if maxWords > 0 && len(words) > maxWords {
+		words := strings.Fields(wordSeparators.Replace(strings.Trim(f, " \t\r-*•\"'`."))) // bullets, quotes, trailing period
+		if len(words) > maxWords {
 			continue
 		}
 		for i, w := range words {
 			words[i] = singular(w)
 		}
-		l = strings.Join(words, "-")
-		if _, dup := seen[l]; l == "" || dup {
-			continue
+		if l := strings.Join(words, "-"); l != "" && !slices.Contains(out, l) {
+			out = append(out, l)
 		}
-		seen[l] = struct{}{}
-		out = append(out, l)
 	}
-	return out
+	return out[:min(len(out), maxLabels)]
 }
 
 // singular drops a plural ending: "batteries" -> "battery", "waffles" -> "waffle".

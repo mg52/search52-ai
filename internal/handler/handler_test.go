@@ -20,7 +20,7 @@ func (fakeLLM) Complete(_ context.Context, _, user string) (string, error) {
 
 func do(t *testing.T, method, path, body string) *httptest.ResponseRecorder {
 	t.Helper()
-	h := New(index.New(fakeLLM{}, index.Options{MaxLabels: 50}))
+	h := New(index.New(fakeLLM{}, index.Options{IndexLabels: index.LabelRange{Min: 5, Max: 15}, SearchLabels: index.LabelRange{Min: 10, Max: 20}, MaxLabelWords: 1, MinLabelDocs: 5, MaxResults: 100}))
 	return doWith(t, h, method, path, body)
 }
 
@@ -40,7 +40,7 @@ func TestCreateDocumentValidation(t *testing.T) {
 }
 
 func TestIndexSearchDelete(t *testing.T) {
-	h := New(index.New(fakeLLM{}, index.Options{MaxLabels: 50}))
+	h := New(index.New(fakeLLM{}, index.Options{IndexLabels: index.LabelRange{Min: 5, Max: 15}, SearchLabels: index.LabelRange{Min: 10, Max: 20}, MaxLabelWords: 1, MinLabelDocs: 5, MaxResults: 100}))
 	if w := doWith(t, h, "POST", "/documents", `{"id": "a", "content": "audio gear"}`); w.Code != http.StatusCreated {
 		t.Fatalf("create: %d %s", w.Code, w.Body)
 	}

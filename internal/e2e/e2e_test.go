@@ -53,7 +53,7 @@ func newService(t *testing.T) string {
 	t.Helper()
 	llm := mockllm.NewServer(mockllm.New())
 	t.Cleanup(llm.Close)
-	svc := httptest.NewServer(handler.New(index.New(ai.NewLLMClient(llm.URL, "", "mock"), index.Options{MaxLabels: 50, MaxLabelWords: 1, MinLabelDocs: 5, MaxResults: 100, MinRelativeScore: 0.2})).Routes())
+	svc := httptest.NewServer(handler.New(index.New(ai.NewLLMClient(llm.URL, "", "mock"), index.Options{IndexLabels: index.LabelRange{Min: 5, Max: 15}, SearchLabels: index.LabelRange{Min: 10, Max: 20}, MaxLabelWords: 1, MinLabelDocs: 5, MaxResults: 100, MinRelativeScore: 0.2})).Routes())
 	t.Cleanup(svc.Close)
 	return svc.URL
 }
