@@ -52,9 +52,10 @@ func TestAddSearch(t *testing.T) {
 		t.Errorf("labels = %v", labels)
 	}
 	// "a" shares two labels, "b" one, "c" none.
-	// audio has 2 docs, earphone 1: total 3. "a" has both (2/3), "b" audio (1/3).
+	// 3 docs; audio is on 2 (idf ln(1+1.5/2.5) = 0.470), earphone on 1
+	// (ln(1+2.5/1.5) = 0.981): "a" has both, "b" audio only.
 	if len(docs) != 2 || docs[0].ID != "a" || docs[1].ID != "b" || docs[0].Content != "bose earbuds" ||
-		docs[0].Score != 0.6667 || docs[1].Score != 0.3333 {
+		docs[0].Score != 1.451 || docs[1].Score != 0.47 {
 		t.Errorf("docs = %+v", docs)
 	}
 	if want := []string{"audio", "earphone"}; !reflect.DeepEqual(idx.byID["a"], want) {
@@ -133,10 +134,10 @@ func (p *promptLLM) Complete(_ context.Context, system, _ string) (string, error
 	return "audio, earphones", nil
 }
 
-// label1 has 100 docs, label2 200, label4 150 and the query also has label8,
-// which is not in the index and adds nothing: total is 450. Doc 42
-// (label2+label4) scores 2/450 = 0.004444, doc 43 and every other doc with one
-// query label 1/450 = 0.002222.
+// Rare labels weigh more. Of 499 docs label1 is on 100 (idf 1.604), label2 on
+// 200 (0.914) and label4 on 150 (1.201); the query also has label8, which is
+// not in the index and adds nothing. Doc 42 (label2+label4) scores 2.114, doc
+// 43 and the other label1 docs 1.604.
 func TestSearchScore(t *testing.T) {
 	llm := fakeLLM{"q": "label2, label4, label1, label8", "42": "label2, label4", "43": "label1"}
 	for i := 0; i < 99; i++ {
@@ -168,7 +169,7 @@ func TestSearchScore(t *testing.T) {
 		t.Fatalf("got %d results, want %d", len(res), testOpts.MaxResults)
 	}
 	got := fmt.Sprintf("%s %v %s %v %s %v", res[0].ID, res[0].Score, res[1].ID, res[1].Score, res[2].ID, res[2].Score)
-	if got != "42 0.004444 43 0.002222 a0 0.002222" {
+	if got != "42 2.114 43 1.604 a0 1.604" {
 		t.Errorf("got %s", got)
 	}
 }
@@ -249,19 +250,27 @@ func TestSearchLimit(t *testing.T) {
 	}
 }
 
-// Results under MinRelativeScore (20%) of the best score are dropped. A score
-// is shared labels / total, so relative to "top" (all six labels, 100%), "keep" two (33%), "drop" one (16.7%).
+// Results under MinRelativeScore (20%) of the best score are dropped. Of 11
+// documents a is on 2, b on 1 and z on 9, so a weighs ln(1+9.5/2.5) = 1.569,
+// b ln(1+10.5/1.5) = 2.079 and z ln(1+2.5/9.5) = 0.234: "top" (a, b) scores
+// 3.648, "keep" (a) 1.569 (43%), "drop" and the fillers (z) 0.234 (6%).
 func TestRelativeScoreCutoff(t *testing.T) {
-	idx := New(fakeLLM{"top": "a, b, c, d, e, f", "keep": "a, b", "drop": "a", "q": "a, b, c, d, e, f"}, testOpts)
+	llm := fakeLLM{"top": "a, b", "keep": "a", "drop": "z", "q": "a, b, z"}
+	for i := 0; i < 8; i++ {
+		llm[fmt.Sprint("f", i)] = "z"
+	}
+	idx := New(llm, testOpts)
 	ctx := context.Background()
-	for _, id := range []string{"top", "keep", "drop"} {
-		idx.Add(ctx, id, id)
+	for id := range llm {
+		if id != "q" {
+			idx.Add(ctx, id, id)
+		}
 	}
 	res, _, err := idx.Search(ctx, "q")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(res) != 2 || res[0].ID != "top" || res[1].ID != "keep" {
+	if len(res) != 2 || res[0].ID != "top" || res[0].Score != 3.648 || res[1].ID != "keep" || res[1].Score != 1.569 {
 		t.Errorf("results = %+v, want [top keep]", res)
 	}
 }
@@ -465,10 +474,10 @@ func TestGetList(t *testing.T) {
 	}
 }
 
-// The scoring example: query labels audio (d1, d2, d3), earphone (d2) and
-// speaker (d2, d3, d4) give total 3+1+3 = 7, and a document scores the number
-// of those labels it has over 7.
-func TestScoreIsSharedLabelsOverTotal(t *testing.T) {
+// The scoring example: 5 documents, query labels audio (d1, d2, d3), earphone
+// (d2) and speaker (d2, d3, d4). audio and speaker weigh ln(1+2.5/3.5) = 0.539,
+// earphone ln(1+4.5/1.5) = 1.386, and a document sums the labels it has.
+func TestScoreIsSumOfIDF(t *testing.T) {
 	llm := fakeLLM{"q": "audio, earphone, speaker", "d1": "audio", "d2": "audio, earphone, speaker", "d3": "audio, speaker", "d4": "speaker", "d5": "kitchen"}
 	idx := New(llm, Options{IndexLabels: 15, SearchLabels: 15, MaxLabelWords: 1, MaxResults: 100})
 	ctx := context.Background()
@@ -480,7 +489,7 @@ func TestScoreIsSharedLabelsOverTotal(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := fmt.Sprint(res[0].ID, res[0].Score, " ", res[1].ID, res[1].Score, " ", res[2].ID, res[2].Score, " ", res[3].ID, res[3].Score, " ", len(res))
-	if want := "d20.4286 d30.2857 d10.1429 d40.1429 4"; got != want { // 3/7, 2/7, 1/7, 1/7; d5 shares nothing
+	if want := "d22.464 d31.078 d10.539 d40.539 4"; got != want { // d5 shares nothing
 		t.Errorf("got %s, want %s", got, want)
 	}
 }

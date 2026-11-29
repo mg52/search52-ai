@@ -17,13 +17,16 @@ A small in-memory search service that uses an LLM to label documents.
   `id → document` in memory.
 - **Search** (`POST /search`) — the query goes through the same prompt and
   normalization, and every document sharing a label with it is returned as the
-  stored `id` + `content` + `score`, best first. `total` is the sum, over the
-  query's labels, of how many documents have each label, and a document's score
-  is the number of query labels it has divided by `total`. For a query labelled
-  `audio, earphone, speaker` with `audio` on d1, d2, d3, `earphone` on d2 and
-  `speaker` on d2, d3, d4, `total` is 3 + 1 + 3 = 7: d2 = 3/7, d3 = 2/7,
-  d1 = d4 = 1/7. Every label counts the same, so the ranking is by how many
-  query labels a document shares. Ties are ordered by id. Scores are shown with
+  stored `id` + `content` + `score`, best first. Rare labels count more: each
+  query label is worth its IDF, `ln(1 + (N - n + 0.5) / (n + 0.5))`, where `N`
+  is the number of documents in the index and `n` the number with that label
+  (the BM25 form), and a document's score is the sum of the IDFs of the query
+  labels it has. A label on almost every document (`clothing` in a clothes shop)
+  is worth almost nothing, so it cannot carry a result. With 5 documents and a
+  query labelled `audio, earphone, speaker` where `audio` is on d1, d2, d3,
+  `earphone` on d2 and `speaker` on d2, d3, d4: `audio` and `speaker` weigh
+  0.539, `earphone` 1.386, so d2 = 2.464, d3 = 1.078, d1 = d4 = 0.539. Ties are
+  ordered by id. Scores are shown with
   4 significant digits; sorting uses the exact values. Results scoring under `MIN_RELATIVE_SCORE` of the best one are dropped (the
   best result always stays) and at most `MAX_RESULTS` are returned.
 
@@ -116,7 +119,7 @@ curl -X POST localhost:8080/documents -d '{"id": "audio-02", "content": "Bose Qu
 # {"id":"audio-02","content":"...","labels":["audio","sound","earphones","noise-cancelling"]}
 
 curl -X POST localhost:8080/search -d '{"q": "noise cancelling earbuds"}'
-# {"labels":["earphones","noise-cancelling",...],"documents":[{"id":"audio-02","content":"...","score":0.2857}]}
+# {"labels":["earphones","noise-cancelling",...],"documents":[{"id":"audio-02","content":"...","score":6.94}]}
 
 curl 'localhost:8080/documents?offset=0&limit=10'
 # {"total":1,"offset":0,"limit":10,"documents":[{"id":"audio-02","content":"...","labels":[...]}]}
