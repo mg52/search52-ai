@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -43,10 +44,10 @@ type LLMClient struct {
 
 // NewLLMClient returns a client with the defaults: 10 minute timeout, 3
 // attempts, reasoning effort "none", temperature 0, 300 max tokens. Set the
-// exported fields to change them.
+// exported fields to change them. A trailing "/" on baseURL is ignored.
 func NewLLMClient(baseURL, apiKey, model string) *LLMClient {
 	return &LLMClient{
-		baseURL:         baseURL,
+		baseURL:         strings.TrimRight(baseURL, "/"),
 		apiKey:          apiKey,
 		model:           model,
 		http:            &http.Client{},
@@ -107,10 +108,14 @@ func (c *LLMClient) Complete(ctx context.Context, system, user string) (string, 
 	}
 	content := resp.Choices[0].Message.Content
 	if resp.Choices[0].FinishReason == "length" {
-		// Cut off by MaxTokens: the last label may be half written, drop it.
-		if i := strings.LastIndex(content, ","); i >= 0 {
-			content = content[:i]
+		// Cut off by MaxTokens: the last label may be half written, so drop
+		// everything after the last separator parseLabels knows (or the last
+		// space, for a space separated reply).
+		i := strings.LastIndexAny(content, ",;|\n")
+		if i < 0 {
+			i = strings.LastIndexAny(content, " \t")
 		}
+		content = content[:max(i, 0)]
 	}
 	return content, nil
 }
@@ -137,15 +142,27 @@ func (c *LLMClient) post(ctx context.Context, body, out any) error {
 	defer resp.Body.Close()
 
 	if resp.StatusCode >= 400 {
-		b, _ := io.ReadAll(resp.Body)
-		return &apiError{status: resp.StatusCode, body: string(b)}
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 2048)) // enough for a log line
+		return &apiError{status: resp.StatusCode, body: string(b), retryAfter: retryAfter(resp.Header.Get("Retry-After"))}
 	}
 	return json.NewDecoder(resp.Body).Decode(out)
 }
 
 type apiError struct {
-	status int
-	body   string
+	status     int
+	body       string
+	retryAfter time.Duration // from the Retry-After header, 0 when absent
+}
+
+// retryAfter reads a Retry-After header: seconds or an HTTP date.
+func retryAfter(v string) time.Duration {
+	if s, err := strconv.Atoi(v); err == nil {
+		return time.Duration(max(s, 0)) * time.Second
+	}
+	if t, err := http.ParseTime(v); err == nil {
+		return max(time.Until(t), 0)
+	}
+	return 0
 }
 
 func (e *apiError) Error() string {
@@ -163,18 +180,30 @@ func retryable(err error) bool {
 	return true
 }
 
+// maxRetryWait caps the wait between two attempts. A server whose Retry-After
+// asks for longer is not retried: the caller would hang for too long.
+const maxRetryWait = time.Minute
+
 // retry calls fn up to attempts times (at least once), waiting 1s, 2s, 4s...
-// between tries, and stops early on success or an error that is not retryable.
+// (at most maxRetryWait) between tries, or what the server's Retry-After says,
+// and stops early on success or an error that is not retryable.
 func retry(ctx context.Context, attempts int, fn func() error) error {
 	for i := 0; ; i++ {
 		err := fn()
 		if err == nil || !retryable(err) || i+1 >= attempts {
 			return err
 		}
+		wait := min(time.Second<<min(i, 10), maxRetryWait)
+		if ae := (*apiError)(nil); errors.As(err, &ae) && ae.retryAfter > 0 {
+			if ae.retryAfter > maxRetryWait {
+				return err
+			}
+			wait = ae.retryAfter
+		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(time.Second << i):
+		case <-time.After(wait):
 		}
 	}
 }

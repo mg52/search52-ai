@@ -16,7 +16,7 @@ Write the labels in this order:
 2. Then the specific and detailed labels: the main thing, its type, its features, and the brand name if there is one.
 
 Rules:
-- Return from {{min}} to {{max}} labels. Every label must be relevant to the text.
+- Return about {{avg}} labels on average: fewer for a short or simple text, more for a detailed one. Every label must be relevant to the text.
 - {{words}}
 - Use simple, plain words that anyone understands. Make the labels as simple and clear as possible.
 - Always write the labels in English, even if the text is in another language.
@@ -35,9 +35,10 @@ Labels already used in the index, most used first:
 When one of these labels fits the text, use it exactly as written instead of inventing a similar one. Only add a new label when none of them fits.`
 
 // Prompt is the system prompt that turns a document or a search query into
-// minLabels to maxLabels labels of at most maxWords words each, broad categories first.
-func Prompt(minLabels, maxLabels, maxWords int) string {
-	return strings.NewReplacer("{{min}}", strconv.Itoa(minLabels), "{{max}}", strconv.Itoa(maxLabels), "{{words}}", wordsRule(maxWords)).Replace(prompt)
+// about avgLabels labels (a hint, not a limit) of at most maxWords words each,
+// broad categories first.
+func Prompt(avgLabels, maxWords int) string {
+	return strings.NewReplacer("{{avg}}", strconv.Itoa(avgLabels), "{{words}}", wordsRule(maxWords)).Replace(prompt)
 }
 
 func wordsRule(maxWords int) string {
@@ -51,10 +52,10 @@ func wordsRule(maxWords int) string {
 // the caller passes most used first. It is for when the LLM should reuse those
 // labels instead of inventing synonyms. Prompt is unchanged and is a prefix of
 // this text.
-func PromptWithLabels(minLabels, maxLabels, maxWords int, existing []string) string {
+func PromptWithLabels(avgLabels, maxWords int, existing []string) string {
 	list := "(none yet)"
 	if len(existing) > 0 {
 		list = strings.Join(existing, ", ")
 	}
-	return Prompt(minLabels, maxLabels, maxWords) + strings.ReplaceAll(existingLabelsBlock, "{{labels}}", list)
+	return Prompt(avgLabels, maxWords) + strings.ReplaceAll(existingLabelsBlock, "{{labels}}", list)
 }

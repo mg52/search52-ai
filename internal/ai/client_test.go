@@ -200,3 +200,59 @@ func TestCompleteTruncatedReply(t *testing.T) {
 		}
 	}
 }
+
+// A reply cut off by max_tokens loses its last label, whatever separates them.
+func TestCompleteTruncated(t *testing.T) {
+	for content, want := range map[string]string{
+		"kitchen, kettle, elec": "kitchen, kettle",
+		"kitchen\nkettle\nelec": "kitchen\nkettle",
+		"kitchen kettle elec":   "kitchen kettle",
+		"kitch":                 "",
+	} {
+		srv := chatServer(t, func(w http.ResponseWriter, r *http.Request) {
+			json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{"message": map[string]any{"content": content}, "finish_reason": "length"}},
+			})
+		})
+		if got, err := NewLLMClient(srv.URL, "k", "m").Complete(context.Background(), "s", "u"); err != nil || got != want {
+			t.Errorf("%q: got %q, %v; want %q", content, got, err, want)
+		}
+	}
+}
+
+func TestBaseURLTrailingSlash(t *testing.T) {
+	srv := chatServer(t, func(w http.ResponseWriter, r *http.Request) { okReply(w, "ok") })
+	if _, err := NewLLMClient(srv.URL+"/", "k", "m").Complete(context.Background(), "s", "u"); err != nil {
+		t.Fatalf("trailing slash: %v", err)
+	}
+}
+
+// Retry-After is waited for, and not retried at all when it asks too much.
+func TestRetryAfter(t *testing.T) {
+	var calls int32
+	srv := chatServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if atomic.AddInt32(&calls, 1) == 1 {
+			w.Header().Set("Retry-After", "2")
+			http.Error(w, "slow down", http.StatusTooManyRequests)
+			return
+		}
+		okReply(w, "ok")
+	})
+	start := time.Now()
+	if _, err := NewLLMClient(srv.URL, "k", "m").Complete(context.Background(), "s", "u"); err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Since(start); d < 2*time.Second {
+		t.Errorf("retried after %v, want >= 2s (Retry-After)", d)
+	}
+
+	calls = 0
+	long := chatServer(t, func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&calls, 1)
+		w.Header().Set("Retry-After", "3600")
+		http.Error(w, "slow down", http.StatusTooManyRequests)
+	})
+	if _, err := NewLLMClient(long.URL, "k", "m").Complete(context.Background(), "s", "u"); err == nil || calls != 1 {
+		t.Errorf("err = %v, calls = %d; want an error after 1 call", err, calls)
+	}
+}

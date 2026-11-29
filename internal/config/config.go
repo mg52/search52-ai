@@ -15,6 +15,15 @@ import (
 type Config struct {
 	// PORT: HTTP port the server listens on.
 	Port string
+	// MAX_BODY_BYTES: largest request body accepted; bigger ones get 413.
+	MaxBodyBytes int
+	// MAX_BATCH_DOCUMENTS: most documents one /documents/batch request may carry.
+	// The batch is labelled one LLM call at a time, so this also bounds how long
+	// one request can run.
+	MaxBatchDocuments int
+	// SHUTDOWN_TIMEOUT: on SIGINT/SIGTERM, how long requests still running may
+	// take to finish before the server exits anyway.
+	ShutdownTimeout time.Duration
 
 	// LLM_BASE_URL (required): base URL of the OpenAI-compatible chat endpoint,
 	// e.g. http://localhost:11434/v1 for Ollama.
@@ -43,18 +52,15 @@ type Config struct {
 	// A label list is short (about 3 tokens per label), so this is a safety net:
 	// it stops a model that never ends the list from running for minutes. If a
 	// reply is cut off, its last, possibly half written label is dropped. Keep it
-	// well above LLM_MAX_LABELS_FOR_SEARCH x 3.
+	// well above AVG_LLM_LABEL_FOR_INDEX x 6.
 	LLMMaxTokens int
-	// LLM_MIN_LABELS_FOR_INDEX and LLM_MAX_LABELS_FOR_INDEX: the LLM is asked for
-	// this many labels (min to max, broad categories first) when it labels a
-	// document being indexed. The first max labels it returns (after labels that
-	// break LLM_MAX_LABEL_WORDS are removed) are stored, so extras are dropped;
-	// a shorter list is accepted as it is.
-	LLMMinLabelsForIndex, LLMMaxLabelsForIndex int
-	// LLM_MIN_LABELS_FOR_SEARCH and LLM_MAX_LABELS_FOR_SEARCH: the same for the
-	// search query. Queries are short, so they usually want a wider net than
-	// documents to reach the same vocabulary.
-	LLMMinLabelsForSearch, LLMMaxLabelsForSearch int
+	// AVG_LLM_LABEL_FOR_INDEX: how many labels the LLM is told to give, on
+	// average, for a document being indexed (fewer for a short text, more for a
+	// detailed one). Only a hint: every label it returns is stored.
+	AvgLLMLabelForIndex int
+	// AVG_LLM_LABEL_FOR_SEARCH: the same for a search query. Queries are short,
+	// and every extra query label can pull in unrelated documents, so keep it low.
+	AvgLLMLabelForSearch int
 	// LLM_MAX_LABEL_WORDS: most words in one label. With 1 the LLM is asked for
 	// single words and any longer label is ignored. Words are split on spaces,
 	// underscores and hyphens.
@@ -66,12 +72,8 @@ type Config struct {
 	// the index (it carries every label), so each call gets slower and costlier.
 	LLMSendExistingLabels bool
 
-	// MIN_LABEL_DOCS: when weighing a search, a label counts as having at least
-	// this many documents, so a label that only one or two documents happen to
-	// have cannot dominate the ranking. Raise it for bigger indexes.
-	MinLabelDocs int
 	// MIN_RELATIVE_SCORE: search results scoring less than this fraction of the
-	// best result are dropped (0 to 1; 0.2 = under 20% of the top score). The best
+	// best result are dropped (0 to 1; 0.4 = under 40% of the top score). The best
 	// result always stays. 0 keeps every match.
 	MinRelativeScore float64
 	// MAX_RESULTS: most documents one search returns, best first.
@@ -81,22 +83,22 @@ type Config struct {
 // Load reads the configuration and reports every invalid or missing variable at once.
 func Load() (*Config, error) {
 	c := &Config{
-		Port:                  cmp.Or(os.Getenv("PORT"), "8080"),
-		LLMBaseURL:            os.Getenv("LLM_BASE_URL"),
-		LLMModel:              os.Getenv("LLM_MODEL"),
-		LLMAPIKey:             os.Getenv("LLM_API_KEY"),
-		LLMTimeout:            10 * time.Minute,
-		LLMMaxAttempts:        3,
-		LLMReasoningEffort:    "none",
-		LLMMaxTokens:          300,
-		LLMMinLabelsForIndex:  5,
-		LLMMaxLabelsForIndex:  15,
-		LLMMinLabelsForSearch: 5,
-		LLMMaxLabelsForSearch: 15,
-		LLMMaxLabelWords:      1,
-		MinLabelDocs:          5,
-		MinRelativeScore:      0.2,
-		MaxResults:            100,
+		Port:                 cmp.Or(os.Getenv("PORT"), "8080"),
+		MaxBodyBytes:         1 << 20,
+		MaxBatchDocuments:    100,
+		ShutdownTimeout:      30 * time.Second,
+		LLMBaseURL:           os.Getenv("LLM_BASE_URL"),
+		LLMModel:             os.Getenv("LLM_MODEL"),
+		LLMAPIKey:            os.Getenv("LLM_API_KEY"),
+		LLMTimeout:           10 * time.Minute,
+		LLMMaxAttempts:       3,
+		LLMReasoningEffort:   "none",
+		LLMMaxTokens:         300,
+		AvgLLMLabelForIndex:  8,
+		AvgLLMLabelForSearch: 4,
+		LLMMaxLabelWords:     1,
+		MinRelativeScore:     0.4,
+		MaxResults:           100,
 	}
 	if v, ok := os.LookupEnv("LLM_REASONING_EFFORT"); ok {
 		c.LLMReasoningEffort = v // empty is allowed: it omits the field
@@ -104,37 +106,24 @@ func Load() (*Config, error) {
 	err := errors.Join(
 		required("LLM_BASE_URL", c.LLMBaseURL),
 		required("LLM_MODEL", c.LLMModel),
+		positiveInt("MAX_BODY_BYTES", &c.MaxBodyBytes),
+		positiveInt("MAX_BATCH_DOCUMENTS", &c.MaxBatchDocuments),
+		duration("SHUTDOWN_TIMEOUT", &c.ShutdownTimeout),
 		duration("LLM_TIMEOUT", &c.LLMTimeout),
 		positiveInt("LLM_MAX_ATTEMPTS", &c.LLMMaxAttempts),
 		number("LLM_TEMPERATURE", &c.LLMTemperature, 0, 2),
 		positiveInt("LLM_MAX_TOKENS", &c.LLMMaxTokens),
-		positiveInt("LLM_MIN_LABELS_FOR_INDEX", &c.LLMMinLabelsForIndex),
-		positiveInt("LLM_MAX_LABELS_FOR_INDEX", &c.LLMMaxLabelsForIndex),
-		positiveInt("LLM_MIN_LABELS_FOR_SEARCH", &c.LLMMinLabelsForSearch),
-		positiveInt("LLM_MAX_LABELS_FOR_SEARCH", &c.LLMMaxLabelsForSearch),
+		positiveInt("AVG_LLM_LABEL_FOR_INDEX", &c.AvgLLMLabelForIndex),
+		positiveInt("AVG_LLM_LABEL_FOR_SEARCH", &c.AvgLLMLabelForSearch),
 		positiveInt("LLM_MAX_LABEL_WORDS", &c.LLMMaxLabelWords),
 		boolean("LLM_SEND_EXISTING_LABELS", &c.LLMSendExistingLabels),
-		positiveInt("MIN_LABEL_DOCS", &c.MinLabelDocs),
 		number("MIN_RELATIVE_SCORE", &c.MinRelativeScore, 0, 1),
 		positiveInt("MAX_RESULTS", &c.MaxResults),
 	)
-	if err == nil { // the ranges can only be compared once they are known to be numbers
-		err = errors.Join(
-			notAbove("LLM_MIN_LABELS_FOR_INDEX", c.LLMMinLabelsForIndex, "LLM_MAX_LABELS_FOR_INDEX", c.LLMMaxLabelsForIndex),
-			notAbove("LLM_MIN_LABELS_FOR_SEARCH", c.LLMMinLabelsForSearch, "LLM_MAX_LABELS_FOR_SEARCH", c.LLMMaxLabelsForSearch),
-		)
-	}
 	if err != nil {
 		return nil, err
 	}
 	return c, nil
-}
-
-func notAbove(lowName string, low int, highName string, high int) error {
-	if low > high {
-		return fmt.Errorf("%s (%d) must not be more than %s (%d)", lowName, low, highName, high)
-	}
-	return nil
 }
 
 func required(name, value string) error {

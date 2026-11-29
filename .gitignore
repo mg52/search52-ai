@@ -34,3 +34,6 @@ go.work.sum
 *.py
 
 *.toml
+
+# real-LLM test corpus and queries
+!integration_test/*.json

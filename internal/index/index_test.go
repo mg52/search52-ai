@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -22,7 +23,7 @@ func (f fakeLLM) Complete(_ context.Context, _, user string) (string, error) {
 	return out, nil
 }
 
-var testOpts = Options{IndexLabels: LabelRange{5, 15}, SearchLabels: LabelRange{10, 20}, MaxLabelWords: 1, MinLabelDocs: 5, MaxResults: 100, MinRelativeScore: 0.2}
+var testOpts = Options{IndexLabels: 15, SearchLabels: 20, MaxLabelWords: 1, MaxResults: 100, MinRelativeScore: 0.2}
 
 func newTestIndex() *Index {
 	return New(fakeLLM{
@@ -51,9 +52,9 @@ func TestAddSearch(t *testing.T) {
 		t.Errorf("labels = %v", labels)
 	}
 	// "a" shares two labels, "b" one, "c" none.
-	// audio has 2 docs, earphone 1: total 3; both count as 5 docs, so each is worth 0.6.
+	// audio has 2 docs, earphone 1: total 3. "a" has both (2/3), "b" audio (1/3).
 	if len(docs) != 2 || docs[0].ID != "a" || docs[1].ID != "b" || docs[0].Content != "bose earbuds" ||
-		docs[0].Score != 1.2 || docs[1].Score != 0.6 {
+		docs[0].Score != 0.6667 || docs[1].Score != 0.3333 {
 		t.Errorf("docs = %+v", docs)
 	}
 	if want := []string{"audio", "earphone"}; !reflect.DeepEqual(idx.byID["a"], want) {
@@ -67,7 +68,7 @@ func TestAddReplacesOldLabels(t *testing.T) {
 	idx.Add(ctx, "a", "bose earbuds")
 	idx.Add(ctx, "a", "coffee beans")
 
-	if len(idx.byLabel["earphone"]) != 0 || len(idx.byLabel["coffee"]) != 1 {
+	if len(idx.byLabel[labelKey("earphone")]) != 0 || len(idx.byLabel[labelKey("coffee")]) != 1 {
 		t.Errorf("byLabel = %v", idx.byLabel)
 	}
 }
@@ -118,7 +119,7 @@ func TestParseLabels(t *testing.T) {
 		{" , \n", []string{}},
 	}
 	for _, tc := range tests {
-		if got := parseLabels(tc.raw, 1, 50); !reflect.DeepEqual(got, tc.want) {
+		if got := parseLabels(tc.raw, 1); !reflect.DeepEqual(got, tc.want) {
 			t.Errorf("parseLabels(%q) = %q, want %q", tc.raw, got, tc.want)
 		}
 	}
@@ -132,10 +133,10 @@ func (p *promptLLM) Complete(_ context.Context, system, _ string) (string, error
 	return "audio, earphones", nil
 }
 
-// Rare labels weigh more. label1 has 100 docs, label2 200, label4 150 and the
-// query also has label8, which is not in the index and is ignored: total is
-// 450. Doc 42 (label2+label4) scores 450/200 + 450/150 = 5.25, doc 43
-// (label1 only) 450/100 = 4.5.
+// label1 has 100 docs, label2 200, label4 150 and the query also has label8,
+// which is not in the index and adds nothing: total is 450. Doc 42
+// (label2+label4) scores 2/450 = 0.004444, doc 43 and every other doc with one
+// query label 1/450 = 0.002222.
 func TestSearchScore(t *testing.T) {
 	llm := fakeLLM{"q": "label2, label4, label1, label8", "42": "label2, label4", "43": "label1"}
 	for i := 0; i < 99; i++ {
@@ -167,36 +168,37 @@ func TestSearchScore(t *testing.T) {
 		t.Fatalf("got %d results, want %d", len(res), testOpts.MaxResults)
 	}
 	got := fmt.Sprintf("%s %v %s %v %s %v", res[0].ID, res[0].Score, res[1].ID, res[1].Score, res[2].ID, res[2].Score)
-	if got != "42 5.25 43 4.5 a0 4.5" {
+	if got != "42 0.004444 43 0.002222 a0 0.002222" {
 		t.Errorf("got %s", got)
 	}
 }
 
-// The LLM is asked for IndexLabels when labelling a document and SearchLabels
-// when labelling a query, and if it returns more only the first Max are kept
-// (labels dropped for being too long do not use up a slot).
-func TestLabelRanges(t *testing.T) {
-	opts := Options{IndexLabels: LabelRange{2, 3}, SearchLabels: LabelRange{4, 6}, MaxLabelWords: 1}
+// The LLM is told IndexLabels when labelling a document and SearchLabels when
+// labelling a query, as an average; every label it returns is kept (labels
+// dropped for being too long aside).
+func TestLabelCounts(t *testing.T) {
+	opts := Options{IndexLabels: 3, SearchLabels: 6, MaxLabelWords: 1}
 	llm := &promptLLM{}
 	ctx := context.Background()
 	idx := New(llm, opts)
 	idx.Add(ctx, "a", "x")
 	idx.Search(ctx, "x")
-	if !strings.Contains(llm.systems[0], "Return from 2 to 3 labels") || !strings.Contains(llm.systems[1], "Return from 4 to 6 labels") {
-		t.Errorf("prompts lack the label ranges:\n%s\n%s", llm.systems[0], llm.systems[1])
+	if !strings.Contains(llm.systems[0], "Return about 3 labels on average") || !strings.Contains(llm.systems[1], "Return about 6 labels on average") {
+		t.Errorf("prompts lack the label counts:\n%s\n%s", llm.systems[0], llm.systems[1])
 	}
 
 	idx = New(fakeLLM{"x": "a, two words, b, c, d, e, f, g, h"}, opts)
-	if labels, _ := idx.Add(ctx, "a", "x"); !reflect.DeepEqual(labels, []string{"a", "b", "c"}) {
-		t.Errorf("document labels = %v, want the first 3 one-word labels", labels)
+	want := []string{"a", "b", "c", "d", "e", "f", "g", "h"}
+	if labels, _ := idx.Add(ctx, "a", "x"); !reflect.DeepEqual(labels, want) {
+		t.Errorf("document labels = %v, want every one-word label", labels)
 	}
-	if _, labels, _ := idx.Search(ctx, "x"); !reflect.DeepEqual(labels, []string{"a", "b", "c", "d", "e", "f"}) {
-		t.Errorf("query labels = %v, want the first 6 one-word labels", labels)
+	if _, labels, _ := idx.Search(ctx, "x"); !reflect.DeepEqual(labels, want) {
+		t.Errorf("query labels = %v, want every one-word label", labels)
 	}
 }
 
 // Documents share one prompt and queries another that differs only in the label
-// range; neither lists existing labels.
+// count; neither lists existing labels.
 func TestPromptPerPurpose(t *testing.T) {
 	llm := &promptLLM{}
 	idx := New(llm, testOpts)
@@ -204,7 +206,7 @@ func TestPromptPerPurpose(t *testing.T) {
 	idx.Add(ctx, "a", "first")
 	idx.Add(ctx, "b", "second")
 	idx.Search(ctx, "query")
-	doc, query := ai.Prompt(5, 15, 1), ai.Prompt(10, 20, 1)
+	doc, query := ai.Prompt(testOpts.IndexLabels, 1), ai.Prompt(testOpts.SearchLabels, 1)
 	if llm.systems[0] != doc || llm.systems[1] != doc || llm.systems[2] != query {
 		t.Errorf("prompts = %q", llm.systems)
 	}
@@ -223,32 +225,6 @@ func TestConcurrentAccess(t *testing.T) {
 		go func() { defer wg.Done(); idx.Remove(id) }()
 	}
 	wg.Wait()
-}
-
-// A label that only a doc or two has weighs like one with minLabelDocs docs, so
-// it cannot dominate: x (1 doc) and y (5 docs) are worth the same.
-func TestWeightFloor(t *testing.T) {
-	llm := fakeLLM{"q": "x, y", "p": "x"}
-	for i := 0; i < 5; i++ {
-		llm[fmt.Sprint("y", i)] = "y"
-	}
-	idx := New(llm, testOpts)
-	ctx := context.Background()
-	for id := range llm {
-		if id != "q" {
-			idx.Add(ctx, id, id)
-		}
-	}
-	res, _, err := idx.Search(ctx, "q")
-	if err != nil {
-		t.Fatal(err)
-	}
-	// total = 1 + 5 = 6; x counts as 5 docs, so both labels weigh 6/5 = 1.2.
-	for _, r := range res {
-		if r.Score != 1.2 {
-			t.Errorf("%s score = %v, want 1.2", r.ID, r.Score)
-		}
-	}
 }
 
 // Search returns at most Options.MaxResults documents.
@@ -273,9 +249,8 @@ func TestSearchLimit(t *testing.T) {
 	}
 }
 
-// Results under MinRelativeScore (20%) of the best score are dropped. All six
-// labels have fewer than 5 docs, so each weighs the same (9/5): "top" has all
-// six (100%), "keep" two (33%), "drop" one (16.7%).
+// Results under MinRelativeScore (20%) of the best score are dropped. A score
+// is shared labels / total, so relative to "top" (all six labels, 100%), "keep" two (33%), "drop" one (16.7%).
 func TestRelativeScoreCutoff(t *testing.T) {
 	idx := New(fakeLLM{"top": "a, b, c, d, e, f", "keep": "a, b", "drop": "a", "q": "a, b, c, d, e, f"}, testOpts)
 	ctx := context.Background()
@@ -299,7 +274,7 @@ func TestParseLabelsMaxWords(t *testing.T) {
 		2: {"kettle", "noise-cancelling"},
 		3: {"kettle", "noise-cancelling", "usb-c-hub"},
 	} {
-		if got := parseLabels(raw, maxWords, 50); !reflect.DeepEqual(got, want) {
+		if got := parseLabels(raw, maxWords); !reflect.DeepEqual(got, want) {
 			t.Errorf("parseLabels(%q, %d) = %q, want %q", raw, maxWords, got, want)
 		}
 	}
@@ -308,7 +283,7 @@ func TestParseLabelsMaxWords(t *testing.T) {
 // MinRelativeScore 0 keeps every match, however low its score.
 func TestSearchNoCutoff(t *testing.T) {
 	llm := fakeLLM{"top": "a, b, c, d, e, f", "drop": "a", "q": "a, b, c, d, e, f"}
-	idx := New(llm, Options{IndexLabels: LabelRange{5, 15}, SearchLabels: LabelRange{10, 20}, MaxLabelWords: 1, MinLabelDocs: 1, MaxResults: 100})
+	idx := New(llm, Options{IndexLabels: 15, SearchLabels: 20, MaxLabelWords: 1, MaxResults: 100})
 	ctx := context.Background()
 	idx.Add(ctx, "top", "top")
 	idx.Add(ctx, "drop", "drop")
@@ -336,7 +311,7 @@ func TestSendExistingLabels(t *testing.T) {
 	ctx := context.Background()
 
 	on := &recordLLM{answers: answers}
-	idx := New(on, Options{IndexLabels: LabelRange{5, 15}, SearchLabels: LabelRange{10, 20}, MaxLabelWords: 1, MinLabelDocs: 1, MaxResults: 100, SendExistingLabels: true})
+	idx := New(on, Options{IndexLabels: 15, SearchLabels: 20, MaxLabelWords: 1, MaxResults: 100, SendExistingLabels: true})
 	idx.Add(ctx, "a", "a")
 	idx.Add(ctx, "b", "b")
 	idx.Add(ctx, "c", "c")
@@ -356,14 +331,156 @@ func TestSendExistingLabels(t *testing.T) {
 	}
 
 	off := &recordLLM{answers: answers}
-	idx = New(off, Options{IndexLabels: LabelRange{5, 15}, SearchLabels: LabelRange{10, 20}, MaxLabelWords: 1})
+	idx = New(off, Options{IndexLabels: 15, SearchLabels: 20, MaxLabelWords: 1})
 	idx.Add(ctx, "a", "a")
 	idx.Add(ctx, "b", "b")
 	idx.Search(ctx, "q")
-	want := []string{ai.Prompt(5, 15, 1), ai.Prompt(5, 15, 1), ai.Prompt(10, 20, 1)} // two documents, then the query
+	want := []string{ai.Prompt(15, 1), ai.Prompt(15, 1), ai.Prompt(20, 1)} // two documents, then the query
 	for i, s := range off.systems {
 		if s != want[i] {
 			t.Errorf("prompt %d without the flag must be the plain prompt:\n%s", i, s)
 		}
+	}
+}
+
+// A singular and its plural get the same key, whatever singular made of them,
+// so they match each other.
+func TestLabelKey(t *testing.T) {
+	for _, pair := range [][2]string{
+		{"movie", "movies"}, {"cookie", "cookies"}, {"hoodie", "hoodies"}, {"watch", "watches"},
+		{"box", "boxes"}, {"glass", "glasses"}, {"battery", "batteries"}, {"key", "keys"},
+		{"bus", "buses"}, {"shoe", "shoes"}, {"noise-cancelling", "noise-cancellings"},
+	} {
+		a, b := labelKey(singular(pair[0])), labelKey(singular(pair[1]))
+		if a != b {
+			t.Errorf("%s -> %s but %s -> %s", pair[0], a, pair[1], b)
+		}
+	}
+}
+
+func TestSearchMatchesPlural(t *testing.T) {
+	idx := New(fakeLLM{"doc": "movies, hoodies, watches", "q": "movie, watch"}, testOpts)
+	ctx := context.Background()
+	idx.Add(ctx, "a", "doc")
+	res, _, err := idx.Search(ctx, "q")
+	if err != nil || len(res) != 1 || res[0].ID != "a" {
+		t.Fatalf("results = %+v, err %v; want doc a", res, err)
+	}
+	if got := idx.existingLabels(); !reflect.DeepEqual(got, []string{"hoody", "movy", "watche"}) {
+		t.Errorf("existingLabels = %v", got)
+	}
+}
+
+// The ways models format a label list beyond plain "a, b, c".
+func TestParseLabelsFormats(t *testing.T) {
+	want := []string{"kitchen", "kettle", "electric"}
+	for _, raw := range []string{
+		"1. kitchen\n2. kettle\n3. electric",
+		"1) Kitchen\n2) Kettle\n3) Electric.",
+		"Labels: kitchen, kettle, electric",
+		"Here are the labels:\nkitchen; kettle; electric",
+		"kitchen | kettle | electric",
+		`["kitchen", "kettle", "electric"]`,
+		`{"labels": ["kitchen", "kettle", "electric"]}`,
+		"<think>\nthe user wants labels, maybe kitchen, appliance</think>\nkitchen, kettle, electric",
+		"kitchen, kettle and electric",
+		"kitchen, kettle, and electric",
+		"**kitchen**, #kettle, (electric)",
+		"kitchen kettle electric", // fallback: space separated
+		"kitchen, kettles, kettle, electric",
+	} {
+		if got := parseLabels(raw, 1); !reflect.DeepEqual(got, want) {
+			t.Errorf("parseLabels(%q) = %q, want %q", raw, got, want)
+		}
+	}
+	if got := parseLabels("4k, 3d, 10. tv", 1); !reflect.DeepEqual(got, []string{"4k", "3d", "tv"}) {
+		t.Errorf("numbers that are not list numbering must stay: %q", got)
+	}
+	// The fallback only runs when the normal split finds nothing.
+	if got := parseLabels("kitchen, noise cancelling", 1); !reflect.DeepEqual(got, []string{"kitchen"}) {
+		t.Errorf("got %q", got)
+	}
+}
+
+// blockLLM answers "x" once release is closed, telling started when it is called.
+type blockLLM struct{ started, release chan struct{} }
+
+func (b blockLLM) Complete(context.Context, string, string) (string, error) {
+	b.started <- struct{}{}
+	<-b.release
+	return "x", nil
+}
+
+// A Remove or a newer Add while an Add waits for the LLM wins: the waiting Add
+// stores nothing and returns ErrConflict.
+func TestAddLosesToLaterRemove(t *testing.T) {
+	llm := blockLLM{make(chan struct{}), make(chan struct{})}
+	idx := New(llm, testOpts)
+	errc := make(chan error)
+	go func() { _, err := idx.Add(context.Background(), "a", "doc"); errc <- err }()
+	<-llm.started
+	idx.Remove("a")
+	close(llm.release)
+	if err := <-errc; err != ErrConflict {
+		t.Fatalf("err = %v, want ErrConflict", err)
+	}
+	if _, ok := idx.Get("a"); ok || len(idx.pending) != 0 {
+		t.Errorf("removed document came back or pending leaked: %v", idx.pending)
+	}
+
+	llm = blockLLM{make(chan struct{}), make(chan struct{})}
+	idx = New(llm, testOpts)
+	go func() { _, err := idx.Add(context.Background(), "a", "old"); errc <- err }()
+	<-llm.started
+	go func() { _, err := idx.Add(context.Background(), "a", "new"); errc <- err }()
+	<-llm.started
+	close(llm.release)
+	errs := []error{<-errc, <-errc}
+	if !slices.Contains(errs, ErrConflict) || !slices.Contains(errs, nil) {
+		t.Fatalf("errs = %v, want one nil and one ErrConflict", errs)
+	}
+	if e, _ := idx.Get("a"); e.Content != "new" {
+		t.Errorf("content = %q, want the newer Add", e.Content)
+	}
+}
+
+func TestGetList(t *testing.T) {
+	idx := newTestIndex()
+	ctx := context.Background()
+	idx.Add(ctx, "b", "sony headphones")
+	idx.Add(ctx, "a", "coffee beans")
+	idx.Add(ctx, "c", "bose earbuds")
+	if e, ok := idx.Get("b"); !ok || e.Content != "sony headphones" || !reflect.DeepEqual(e.Labels, []string{"audio", "headphone"}) {
+		t.Errorf("Get = %+v %v", e, ok)
+	}
+	if _, ok := idx.Get("zz"); ok {
+		t.Error("Get of a missing id must report false")
+	}
+	page, total := idx.List(1, 5)
+	if total != 3 || len(page) != 2 || page[0].ID != "b" || page[1].ID != "c" {
+		t.Errorf("List(1, 5) = %+v, %d", page, total)
+	}
+	if page, _ := idx.List(10, 5); len(page) != 0 {
+		t.Errorf("List past the end = %+v", page)
+	}
+}
+
+// The scoring example: query labels audio (d1, d2, d3), earphone (d2) and
+// speaker (d2, d3, d4) give total 3+1+3 = 7, and a document scores the number
+// of those labels it has over 7.
+func TestScoreIsSharedLabelsOverTotal(t *testing.T) {
+	llm := fakeLLM{"q": "audio, earphone, speaker", "d1": "audio", "d2": "audio, earphone, speaker", "d3": "audio, speaker", "d4": "speaker", "d5": "kitchen"}
+	idx := New(llm, Options{IndexLabels: 15, SearchLabels: 15, MaxLabelWords: 1, MaxResults: 100})
+	ctx := context.Background()
+	for _, id := range []string{"d1", "d2", "d3", "d4", "d5"} {
+		idx.Add(ctx, id, id)
+	}
+	res, _, err := idx.Search(ctx, "q")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := fmt.Sprint(res[0].ID, res[0].Score, " ", res[1].ID, res[1].Score, " ", res[2].ID, res[2].Score, " ", res[3].ID, res[3].Score, " ", len(res))
+	if want := "d20.4286 d30.2857 d10.1429 d40.1429 4"; got != want { // 3/7, 2/7, 1/7, 1/7; d5 shares nothing
+		t.Errorf("got %s, want %s", got, want)
 	}
 }

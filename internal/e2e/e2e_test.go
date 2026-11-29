@@ -53,7 +53,7 @@ func newService(t *testing.T) string {
 	t.Helper()
 	llm := mockllm.NewServer(mockllm.New())
 	t.Cleanup(llm.Close)
-	svc := httptest.NewServer(handler.New(index.New(ai.NewLLMClient(llm.URL, "", "mock"), index.Options{IndexLabels: index.LabelRange{Min: 5, Max: 15}, SearchLabels: index.LabelRange{Min: 10, Max: 20}, MaxLabelWords: 1, MinLabelDocs: 5, MaxResults: 100, MinRelativeScore: 0.2})).Routes())
+	svc := httptest.NewServer(handler.New(index.New(ai.NewLLMClient(llm.URL, "", "mock"), index.Options{IndexLabels: 15, SearchLabels: 20, MaxLabelWords: 1, MaxResults: 100, MinRelativeScore: 0.2}), handler.Options{MaxBodyBytes: 1 << 20, MaxBatchDocuments: 100}).Routes())
 	t.Cleanup(svc.Close)
 	return svc.URL
 }
@@ -152,7 +152,7 @@ func TestSearch(t *testing.T) {
 }
 
 // The query's labels have 5 (audio), 5 (sound), 2 (earphone) and 2 (cancelling)
-// documents: total 14. Labels with fewer than 5 docs count as 5, so all weigh 2.8.
+// documents: total 14, so a document scores its shared labels / 14.
 func TestSearchScore(t *testing.T) {
 	base := newService(t)
 	indexCorpus(t, base)
@@ -164,7 +164,7 @@ func TestSearchScore(t *testing.T) {
 		}
 	}
 	send(t, "POST", base+"/search", map[string]string{"q": "noise cancelling earbuds"}, &resp)
-	want := map[string]float64{"audio-02": 11.2, "audio-01": 8.4, "audio-04": 8.4, "audio-03": 5.6, "audio-05": 5.6}
+	want := map[string]float64{"audio-02": 0.2857, "audio-01": 0.2143, "audio-04": 0.2143, "audio-03": 0.1429, "audio-05": 0.1429}
 	if len(resp.Documents) != len(want) {
 		t.Fatalf("got %d documents, want %d", len(resp.Documents), len(want))
 	}
@@ -180,8 +180,8 @@ func TestSearchNoMatch(t *testing.T) {
 	indexCorpus(t, base)
 
 	// The mock finds no labels in the query, so labelling fails like an empty model answer.
-	if _, code := search(t, base, "quantum physics"); code != http.StatusInternalServerError {
-		t.Errorf("status = %d, want 500", code)
+	if _, code := search(t, base, "quantum physics"); code != http.StatusBadGateway {
+		t.Errorf("status = %d, want 502", code)
 	}
 }
 

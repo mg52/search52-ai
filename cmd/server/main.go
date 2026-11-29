@@ -1,8 +1,14 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"log"
 	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
 
 	"github.com/mg52/search52-ai/internal/ai"
 	"github.com/mg52/search52-ai/internal/config"
@@ -24,18 +30,40 @@ func main() {
 	llm.MaxTokens = cfg.LLMMaxTokens
 
 	idx := index.New(llm, index.Options{
-		IndexLabels:        index.LabelRange{Min: cfg.LLMMinLabelsForIndex, Max: cfg.LLMMaxLabelsForIndex},
-		SearchLabels:       index.LabelRange{Min: cfg.LLMMinLabelsForSearch, Max: cfg.LLMMaxLabelsForSearch},
+		IndexLabels:        cfg.AvgLLMLabelForIndex,
+		SearchLabels:       cfg.AvgLLMLabelForSearch,
 		MaxLabelWords:      cfg.LLMMaxLabelWords,
 		SendExistingLabels: cfg.LLMSendExistingLabels,
-		MinLabelDocs:       cfg.MinLabelDocs,
 		MinRelativeScore:   cfg.MinRelativeScore,
 		MaxResults:         cfg.MaxResults,
 	})
 
-	addr := ":" + cfg.Port
-	log.Printf("listening on %s", addr)
-	if err := http.ListenAndServe(addr, handler.New(idx).Routes()); err != nil {
+	srv := &http.Server{
+		Addr:    ":" + cfg.Port,
+		Handler: handler.New(idx, handler.Options{MaxBodyBytes: int64(cfg.MaxBodyBytes), MaxBatchDocuments: cfg.MaxBatchDocuments}).Routes(),
+		// Slow or stalled clients can't hold connections open. There is no
+		// WriteTimeout on purpose: a request waits for LLM calls, which
+		// LLM_TIMEOUT x LLM_MAX_ATTEMPTS already bounds per document.
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       time.Minute,
+		IdleTimeout:       2 * time.Minute,
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	errc := make(chan error, 1)
+	go func() { errc <- srv.ListenAndServe() }()
+	log.Printf("listening on %s", srv.Addr)
+
+	select {
+	case err := <-errc:
 		log.Fatalf("server: %v", err)
+	case <-ctx.Done():
+	}
+	log.Printf("shutting down, waiting up to %s for running requests", cfg.ShutdownTimeout)
+	sctx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
+	defer cancel()
+	if err := srv.Shutdown(sctx); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Printf("shutdown: %v", err)
 	}
 }
