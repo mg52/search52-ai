@@ -152,7 +152,8 @@ func TestSearch(t *testing.T) {
 }
 
 // The query's labels have 5 (audio), 5 (sound), 2 (earphone) and 2 (cancelling)
-// documents: total 14, so a document scores its shared labels / 14.
+// of the 20 documents, so audio and sound weigh ln(1+15.5/5.5) = 1.340 and
+// earphone and cancelling ln(1+18.5/2.5) = 2.128.
 func TestSearchScore(t *testing.T) {
 	base := newService(t)
 	indexCorpus(t, base)
@@ -164,7 +165,7 @@ func TestSearchScore(t *testing.T) {
 		}
 	}
 	send(t, "POST", base+"/search", map[string]string{"q": "noise cancelling earbuds"}, &resp)
-	want := map[string]float64{"audio-02": 0.2857, "audio-01": 0.2143, "audio-04": 0.2143, "audio-03": 0.1429, "audio-05": 0.1429}
+	want := map[string]float64{"audio-02": 6.936, "audio-01": 4.808, "audio-04": 4.808, "audio-03": 2.68, "audio-05": 2.68}
 	if len(resp.Documents) != len(want) {
 		t.Fatalf("got %d documents, want %d", len(resp.Documents), len(want))
 	}

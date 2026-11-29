@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"sort"
 	"strconv"
@@ -215,28 +216,31 @@ func round4(f float64) float64 {
 
 // match scores every document that shares a label with labels.
 //
-// total is the sum, over the query labels, of how many documents have each
-// label; a document's score is the number of query labels it has divided by
-// total. With audio on d1, d2, d3, earphone on d2 and speaker on d2, d3, d4,
-// total is 3+1+3 = 7: d2 = 3/7, d3 = 2/7, d1 = d4 = 1/7. Every label counts
-// the same, so the ranking is by how many query labels a document shares.
+// A rare label counts for more than a common one: each query label is worth
+// its IDF, ln(1 + (N - n + 0.5) / (n + 0.5)), where N is the number of
+// documents in the index and n the number with that label (the BM25 form). A
+// document's score is the sum of the IDFs of the query labels it has. A label
+// on every document is worth almost nothing (but never exactly 0, so a match
+// is never dropped), one on a single document the most: with N = 100 a label
+// on 1 document weighs 4.2, on 10 documents 2.3, on all 100 0.005.
 // Scores are not rounded here: Search sorts and cuts on the exact values.
 func (idx *Index) match(labels []string) []Result {
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
 
-	total := 0
-	counts := make(map[string]int)
+	n := float64(len(idx.docs))
+	scores := make(map[string]float64)
 	for _, l := range labels {
 		ids := idx.byLabel[labelKey(l)]
-		total += len(ids)
+		size := float64(len(ids))
+		idf := math.Log(1 + (n-size+0.5)/(size+0.5))
 		for id := range ids {
-			counts[id]++
+			scores[id] += idf
 		}
 	}
-	results := make([]Result, 0, len(counts))
-	for id, n := range counts {
-		results = append(results, Result{Document: idx.docs[id], Score: float64(n) / float64(total)})
+	results := make([]Result, 0, len(scores))
+	for id, score := range scores {
+		results = append(results, Result{Document: idx.docs[id], Score: score})
 	}
 	return results
 }
